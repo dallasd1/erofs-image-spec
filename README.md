@@ -65,6 +65,8 @@ All EROFS-specific metadata is carried on layer descriptors as annotations.
 | `org.erofs.dmverity.hash_offset` | Uncompressed offset where the dm-verity merkle tree begins; the tree covers `[0, hash_offset)` and its length is calculable from `hash_offset`, `block_size`, and the hash algorithm |
 | `org.erofs.dmverity.root_digest` | Root digest of the dm-verity merkle tree |
 | `org.erofs.dmverity.block_size` | dm-verity block size in bytes (default `4096`) |
+| `org.erofs.dmverity.sig_offset` | Uncompressed offset of the root hash signature, immediately after the Merkle tree |
+| `org.erofs.dmverity.sig_size` | Size of the root hash signature in bytes |
 | `org.erofs.role` | Composition role: `overlay-lower`, `overlay-data`, or `device` |
 
 ### containerd 2.3 compatibility

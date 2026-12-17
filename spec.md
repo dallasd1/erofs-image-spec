@@ -29,6 +29,7 @@ For the project overview, status, and contributing guidance, see [`README.md`](R
     - [3.4.5 Per-chunk Checksums](#345-per-chunk-checksums)
     - [3.4.6 Edge Cases](#346-edge-cases)
   - [3.5 dm-verity Merkle Tree](#35-dm-verity-merkle-tree)
+    - [3.5.1 dm-verity Signatures](#351-dm-verity-signatures)
   - [3.6 Whiteouts](#36-whiteouts)
   - [3.7 Hardlinks](#37-hardlinks)
   - [3.8 Layer Ordering](#38-layer-ordering)
@@ -170,6 +171,8 @@ A layer MAY also carry these annotations on the manifest itself for tooling that
 | `org.erofs.dmverity.hash_offset` | `uint` | dm-verity merkle tree present | **Uncompressed** byte offset where the dm-verity merkle tree begins. This is equivalently the size of the EROFS filesystem image. The merkle tree covers data range `[0, hash_offset)` of the uncompressed image data. The tree byte length is calculable from `hash_offset`, `block_size`, and the hash algorithm; no separate size annotation is required. For the raw variant this also equals the layer-blob offset of the tree's first byte. The value MUST be a multiple of `block_size`. |
 | `org.erofs.dmverity.root_digest` | `digest` | dm-verity merkle tree present | Root digest of the dm-verity merkle tree. |
 | `org.erofs.dmverity.block_size` | `uint` | dm-verity merkle tree present (optional; defaults to `4096`) | dm-verity data and hash block size, in bytes. When omitted, consumers MUST assume `4096`. `hash_offset` MUST be a multiple of this value. |
+| `org.erofs.dmverity.sig_offset` | `uint` | dm-verity signature present | **Uncompressed** byte offset where the signature begins, immediately after the Merkle tree. For the raw variant this also equals the layer-blob offset of the signature's first byte. See [§3.5.1](#351-dm-verity-signatures). |
+| `org.erofs.dmverity.sig_size` | `uint` | dm-verity signature present | Size of the signature in bytes. |
 | `org.erofs.role` | `role` | OPTIONAL on any layer descriptor | Marks the layer's composition role. See [§2.4](#24-roles). When absent, the layer is treated as an EROFS filesystem image forming part of the overlay stack or, in the single-layer case, the complete image root filesystem. |
 
 All annotation values are strings as required by the [OCI Annotations][oci-annotations] specification; numeric values are the decimal text representation of the integer.
@@ -250,6 +253,8 @@ A layer blob has the following top-level structure, in order:
 |  ─ EROFS filesystem image                      |
 |  ─ optional: dm-verity merkle tree appended    |
 |              directly after the EROFS image    |
+|  ─ optional: dm-verity signature appended      |
+|              directly after the merkle tree    |
 |                                                |
 |  Encoding:                                     |
 |  ─ raw variant: raw bytes                      |
@@ -442,6 +447,42 @@ The dm-verity metadata needed by the kernel — the tree location, data block si
 - `org.erofs.dmverity.block_size` — dm-verity block size; defaults to `4096` when omitted.
 
 A runtime that mounts the layer with dm-verity MUST supply the data range `[0, hash_offset)` of the uncompressed image data, the block size, and the root digest to the kernel `dm-verity` target.
+
+#### 3.5.1 dm-verity Signatures
+
+A layer with dm-verity MAY include a signature over its root hash.
+dm-verity alone verifies that the protected bytes match a supplied root hash, but does not establish whether that root hash is trusted.
+A root hash signature adds authenticity: it lets a consumer verify that a trusted signer approved the root hash, preventing an attacker from substituting both the protected bytes and the root hash without detection.
+
+**Annotations:**
+A layer descriptor that includes either of the following annotations declares an appended signature:
+
+- `org.erofs.dmverity.sig_offset` — the uncompressed byte offset where the signature begins; for raw layers, this also equals its offset within the layer blob.
+- `org.erofs.dmverity.sig_size` — size of the signature in bytes.
+
+Both signature annotations MUST occur together on that descriptor, along with `org.erofs.dmverity.hash_offset` and `org.erofs.dmverity.root_digest`.
+
+**Layout:**
+`sig_offset` MUST equal `hash_offset + verity_size` as described in [§3.5](#35-dm-verity-merkle-tree), so the signature starts immediately after the Merkle tree.
+`sig_size` MUST be positive, and `sig_offset + sig_size` MUST equal the end of the uncompressed image data, excluding any embedded chunk index.
+The signature is outside the dm-verity-protected data range but is included in the layer blob digest and DiffID per [§5.2](#52-rootfsdiff_ids-optional).
+
+A runtime verifying a signature MUST reject invalid declarations and read `[sig_offset, sig_offset + sig_size)` from the raw backing file or decompressed byte stream.
+
+**Encoding:**
+The range MUST contain exactly one DER-encoded [PKCS #7][rfc2315] detached signature.
+The signature must cover the lowercase hexadecimal root hash from `root_digest`, excluding the algorithm prefix and colon, with no newline or NUL terminator.
+
+**Verification:**
+The runtime loads the root hash signature into the kernel keyring and references it through the [`root_hash_sig_key_desc` dm-verity table option][dmverity-construction].
+The kernel verifies the signature against certificates in its configured trusted keyring.
+If verification fails, creation of the dm-verity device fails.
+Once activated, dm-verity uses the authenticated root hash to verify reads from the layer.
+The runtime MUST reject the layer if signed activation fails.
+
+**Trust policy:**
+A runtime MAY verify signatures when declared or require them.
+When policy requires a signature, the runtime MUST reject a layer that does not declare one.
 
 ### 3.6 Whiteouts
 
@@ -658,7 +699,7 @@ A producer of an EROFS layer MUST:
 3. Emit per-chunk checksums (`HashAlgo > 0`, every entry carrying `Checksum`) when block-level integrity or chunk-level content addressing is desired per [§3.4.5](#345-per-chunk-checksums).
 4. When `CompressionType = 1` and a chunk index is present, encode the `+zstd` image data so that each chunk occupies exactly one zstd frame; chunk boundaries are determined by the chunk index per [§3.3](#33-zstd-compressed-filesystem-image).
 5. Emit `org.erofs.chunk-index.range` and `org.erofs.chunk-index.digest` on the layer descriptor when a chunk index is embedded in the layer blob. MAY emit `org.erofs.chunk-index.mediaType`; when absent consumers assume `application/vnd.erofs.chunk-index.v1`. SHOULD emit `org.erofs.chunk-index.target` on standalone chunk-index layer descriptors per [§3.4.3](#343-delivery-embedded-or-standalone-layer).
-6. Emit `org.erofs.dmverity.hash_offset` and `org.erofs.dmverity.root_digest` when the layer carries a dm-verity merkle tree per [§3.5](#35-dm-verity-merkle-tree). MAY emit `org.erofs.dmverity.block_size`; when absent consumers default to `4096`.
+6. Emit `org.erofs.dmverity.hash_offset` and `org.erofs.dmverity.root_digest` when the layer carries a dm-verity merkle tree per [§3.5](#35-dm-verity-merkle-tree). MAY emit `org.erofs.dmverity.block_size`; when absent consumers default to `4096`. When including a root hash signature, emit both `org.erofs.dmverity.sig_offset` and `org.erofs.dmverity.sig_size` and follow the placement, range, and encoding requirements of [§3.5.1](#351-dm-verity-signatures).
 7. Emit `org.erofs.uncompressed-digest` on every `application/vnd.erofs+zstd` layer descriptor per [§5.2](#52-rootfsdiff_ids-optional). SHOULD also emit `rootfs.diff_ids` for compatibility with consumers that do not yet recognize the annotation. When `rootfs.diff_ids` is omitted, MUST emit `org.erofs.uncompressed-digest` on every compressed layer descriptor.
 8. Declare `erofs` in `os.features` per [§5.4](#54-platform-os-features).
 9. Respect whiteout rules per [§3.6](#36-whiteouts): do not emit whiteouts in layers where no `overlay-lower` predecessor exists. MUST NOT emit `.wh.`-prefixed filenames in EROFS images.
@@ -679,7 +720,7 @@ A consumer of an EROFS layer MUST:
 5. Honor `org.erofs.chunk-index.mediaType` (defaulting to `application/vnd.erofs.chunk-index.v1` when absent); refuse to parse a chunk index whose media type is not recognized, falling back to sequential reads.
 6. Refuse to parse a chunk index whose `CompressionType` is not a recognized value (`0` or `1`) or whose `Flags` contains non-zero bits the consumer does not recognize; fall back to sequential reads.
 7. Verify per-chunk checksums (`HashAlgo > 0`) before treating decompressed bytes as authoritative; treat mismatch as layer corruption.
-8. When dm-verity is present and integrity verification is requested, supply the data range `[0, hash_offset)`, `block_size`, and `root_digest` to the kernel `dm-verity` target.
+8. When dm-verity is present and integrity verification is requested, supply the data range `[0, hash_offset)`, `block_size`, and `root_digest` to the kernel `dm-verity` target. When verifying a declared root hash signature, supply its key description to the kernel dm-verity target
 9. Honor overlayfs whiteout conventions per [§3.6](#36-whiteouts) when composing an overlay stack; ignore whiteout bytes in `device`-role, `overlay-data`-role, and chunk-index layers.
 10. Silently skip standalone `application/vnd.erofs.chunk-index.v1` layers during composition if not implemented.
 11. Treat unknown `org.erofs.*` annotations as informational per [§10.1](#101-extensibility).
@@ -1029,7 +1070,6 @@ Layer 2 (no role) is the first non-device EROFS layer; it receives **both** laye
 The items below are non-normative and describe directions the authors anticipate but do not specify here.
 
 - Standardization of additional integrity primitives (for example, fs-verity per-file digests) within EROFS layers.
-- Signed dm-verity root digests for confidential-container use cases.
 - Sub-layer artifact descriptors for separately distributing the chunk index or dm-verity tree from the underlying filesystem image.
 - A new `rootfs.type` value, distinct from `layers`, if a future revision changes the layer-stacking model in a way that makes the current value semantically inappropriate.
 - Alternative chunk-index formats under a new `application/vnd.erofs.chunk-index.*` namespace — for example indexes that use rolling-hash content-defined chunks, dictionary-shared zstd chunks, or file-path-to-chunk-range mappings.
@@ -1068,6 +1108,7 @@ Test vectors will be provided in a future revision; they are not normative.
 
 [c99]:             https://www.open-std.org/jtc1/sc22/wg14/www/C99RationaleV5.10.pdf
 [dmverity]:        https://docs.kernel.org/admin-guide/device-mapper/verity.html
+[dmverity-construction]: https://docs.kernel.org/admin-guide/device-mapper/verity.html#construction-parameters
 [erofs]:           https://erofs.docs.kernel.org/
 [erofs-format]:    https://erofs.docs.kernel.org/en/latest/design.html
 [erofs-multidev]:  https://erofs.docs.kernel.org/en/latest/design.html#multi-device-support
@@ -1085,6 +1126,7 @@ Test vectors will be provided in a future revision; they are not normative.
 [oci-spec]:        https://github.com/opencontainers/image-spec/blob/main/spec.md
 [overlayfs]:       https://docs.kernel.org/filesystems/overlayfs.html
 [rfc2119]:         https://tools.ietf.org/html/rfc2119
+[rfc2315]:         https://www.rfc-editor.org/rfc/rfc2315.html
 [rfc6838]:         https://tools.ietf.org/html/rfc6838
 [rfc8478]:         https://tools.ietf.org/html/rfc8478
 [rfc8878]:         https://tools.ietf.org/html/rfc8878
